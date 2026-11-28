@@ -22,6 +22,7 @@ Running Claude with `bypassPermissions` on your host machine is risky—it can e
   - [Docker Desktop](https://docker.com/products/docker-desktop) - ensure it's running
   - [OrbStack](https://orbstack.dev/)
   - [Colima](https://github.com/abiosoft/colima): `brew install colima docker && colima start`
+  - [Podman](https://podman.io/) (rootless), e.g. on Fedora. See [Podman on Fedora](#podman-on-fedora)
 
 - **For terminal workflows** (one-time install):
 
@@ -61,6 +62,37 @@ Adjust `--cpu` and `--memory` based on your Mac (e.g., 6/16 for Pro, 8/32 for Ma
 Verify with `colima status` - should show "macOS Virtualization.Framework" and "virtiofs".
 
 </details>
+
+## Podman on Fedora
+
+Rootless Podman works without changes to the template.
+
+```bash
+sudo dnf install podman jq nodejs-npm
+npm install -g @devcontainers/cli        # only needed for the devc terminal workflow
+```
+
+**VS Code:** install `ms-vscode-remote.remote-containers` and add this to your user `settings.json`:
+
+```jsonc
+"dev.containers.dockerPath": "podman"
+```
+
+(Optional if `podman-docker` is installed, since `docker` then runs Podman.) Then run `devc code .` to open the folder directly in the container, or use **Dev Containers: Reopen in Container**.
+
+**devc:** finds Podman automatically when real Docker isn't installed, or when `docker` is the
+`podman-docker` shim. To pick an engine yourself, set `DEVC_CONTAINER_ENGINE=podman` (or `docker`).
+
+What happens under Podman:
+
+- The devcontainer tooling (CLI and VS Code) adds `--userns=keep-id`, so your host uid maps to
+  `vscode` inside the container. Files created in `/workspace` belong to you on the host.
+- It also always adds `--security-opt label=disable`, which runs the container as `spc_t`. Bind
+  mounts work without SELinux relabeling, but **SELinux does not confine the container**. You
+  can't turn this back on from `runArgs`, because `label=disable` takes precedence.
+- `NET_ADMIN`/`NET_RAW` work inside the rootless user namespace, so the
+  [network isolation](#network-isolation) recipe works as written. The rules only affect the
+  container's own network namespace.
 
 ## Quick Start
 
@@ -119,6 +151,27 @@ cd client-repo-1
 claude          # Ready to work
 ```
 
+### Pattern C: One Image, Many Repos (Build Once)
+
+Build the image once, then point any number of repos at it. Each repo still gets its own
+container and volumes (same isolation as Pattern A), but no build step and no per-repo image:
+
+```bash
+devc build-image                 # once; re-run after changing the Dockerfile or to update tools
+cd ~/src/repo-1 && devc . --image
+cd ~/src/repo-2 && devc . --image
+devc code .                      # or open in VS Code directly
+```
+
+`--image` writes a `devcontainer.json` with `"image": "localhost/claude-devc:latest"` in place of
+`build`/`features`. Use `--image=TAG` and `devc build-image TAG` for a custom name. Re-running
+`devc template` on that repo stays in shared mode, and `devc destroy` leaves the shared image alone.
+After `devc build-image`, run `devc rebuild` in a repo to move it onto the new image.
+
+On Podman this also adds `--userns=keep-id:uid=1000,gid=1000`. That maps your host uid onto the
+image's `vscode` user, which saves the ~1.7 GB per-repo `-uid` image `updateRemoteUserUID`
+would otherwise create. The setting is Podman-only, so re-template the repo if you switch to Docker.
+
 ## Token-Based Auth (Headless)
 
 For headless servers or to skip the interactive login wizard:
@@ -144,6 +197,8 @@ devc rebuild        Rebuild container (preserves persistent volumes)
 devc destroy [-f]   Remove container, volumes, and image for current project
 devc down           Stop the container
 devc shell          Open zsh shell in container
+devc code [DIR]     Open DIR in VS Code directly inside its container
+devc list           List devcontainers (with their folders), images and volumes
 devc exec CMD       Execute command inside the container
 devc upgrade        Upgrade Claude Code in the container
 devc mount SRC DST  Add a bind mount (host → container)

@@ -32,9 +32,13 @@ Commands:
     rebuild             Rebuild the devcontainer (preserves auth volumes)
     down                Stop the devcontainer
     shell               Open a shell in the running container
+    list                List devcontainers, their images and volumes
+    code [dir]          Open the folder in VS Code, directly inside the devcontainer
     self-install        Install 'devc' command to ~/.local/bin
     update              Update devc to the latest version
-    template [dir]      Copy devcontainer template to directory (default: current)
+    template [dir] [--image[=TAG]]  Copy devcontainer template to directory (default: current);
+                        --image uses a prebuilt shared image instead of building per repo
+    build-image [TAG]   Build the shared image once (default: localhost/claude-devc:latest)
     exec <cmd>          Execute a command in the running container
     upgrade             Upgrade Claude Code to latest version
     mount <host> <cont> [--readonly]  Add a mount to the devcontainer (recreates container)
@@ -58,6 +62,8 @@ Examples:
     devc cp /some/file ./out    # Copy a path from container to host
     devc destroy                # Remove all project Docker resources
     devc destroy -f             # Skip confirmation prompt
+    devc build-image            # Build the shared image once
+    devc . --image              # Use the shared image in this repo
 EOF
 }
 
@@ -77,7 +83,46 @@ log_error() {
   echo -e "${RED}[devc]${NC} $1" >&2
 }
 
+# Container engine: Docker or Podman. Set DEVC_CONTAINER_ENGINE to force one
+# (e.g. DEVC_CONTAINER_ENGINE=podman). Otherwise use real Docker when present, and
+# fall back to Podman (also when `docker` is just the podman-docker shim).
+detect_container_engine() {
+  if [[ -n "${DEVC_CONTAINER_ENGINE:-}" ]]; then
+    echo "$DEVC_CONTAINER_ENGINE"
+  elif command -v docker &>/dev/null &&
+    ! docker --version 2>/dev/null | grep -qi podman; then
+    echo docker
+  elif command -v podman &>/dev/null; then
+    echo podman
+  else
+    echo docker
+  fi
+}
+CONTAINER_ENGINE="$(detect_container_engine)"
+
+# Every `docker ...` call below goes through the detected engine; Podman accepts the
+# same subcommands and inspect templates used here.
+docker() {
+  command "$CONTAINER_ENGINE" "$@"
+}
+
+# The devcontainer CLI defaults to `docker`; point it at the detected engine. The
+# option has to follow the subcommand. With Podman, the CLI itself adds
+# --userns=keep-id (bind mounts keep your host uid) and --security-opt label=disable.
+devcontainer() {
+  if [[ "$CONTAINER_ENGINE" != docker && $# -gt 0 ]]; then
+    command devcontainer "$1" --docker-path "$CONTAINER_ENGINE" "${@:2}"
+  else
+    command devcontainer "$@"
+  fi
+}
+
 check_devcontainer_cli() {
+  if ! command -v "$CONTAINER_ENGINE" &>/dev/null; then
+    log_error "Container engine '$CONTAINER_ENGINE' not found."
+    log_info "Install Docker or Podman (Fedora: sudo dnf install podman)"
+    exit 1
+  fi
   if ! command -v devcontainer &>/dev/null; then
     log_error "devcontainer CLI not found."
     log_info "Install it with: npm install -g @devcontainers/cli"
@@ -269,15 +314,29 @@ update_devcontainer_mounts() {
 cmd_template() {
   check_jq
 
-  local target_dir="${1:-.}"
+  local target_dir="." shared_image=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --image) shared_image="$DEFAULT_SHARED_IMAGE" ;;
+      --image=*) shared_image="${1#--image=}" ;;
+      *) target_dir="$1" ;;
+    esac
+    shift
+  done
   target_dir="$(cd "$target_dir" 2>/dev/null && pwd)" || {
-    log_error "Directory does not exist: $1"
+    log_error "Directory does not exist: $target_dir"
     exit 1
   }
 
   local devcontainer_dir="$target_dir/.devcontainer"
   local devcontainer_json="$devcontainer_dir/devcontainer.json"
   local preserved_mounts=""
+
+  # Re-templating a repo that uses a shared image keeps using it
+  if [[ -z "$shared_image" && -f "$devcontainer_json" ]]; then
+    shared_image=$(jq -r 'select(.build == null) | .image // empty' \
+      "$devcontainer_json" 2>/dev/null || true)
+  fi
 
   if [[ -d "$devcontainer_dir" ]]; then
     log_warn "Devcontainer already exists at $devcontainer_dir"
@@ -308,6 +367,10 @@ cmd_template() {
     merge_mounts_from_file "$devcontainer_json" "$preserved_mounts"
     rm -f "$preserved_mounts"
     log_info "Custom mounts restored"
+  fi
+
+  if [[ -n "$shared_image" ]]; then
+    use_shared_image "$devcontainer_json" "$shared_image"
   fi
 
   strip_git_mounts_if_not_repo "$devcontainer_json" "$target_dir"
@@ -793,8 +856,57 @@ cmd_update() {
 
 cmd_dot() {
   # Install template and start container in one command
-  cmd_template "."
+  cmd_template "." "$@"
   cmd_up "."
+}
+
+DEFAULT_SHARED_IMAGE="localhost/claude-devc:latest"
+
+# Build the template once into a named image that any number of repos can use
+# (see `devc template --image`). Features are baked in, so repos skip the build.
+cmd_build_image() {
+  local tag="${1:-$DEFAULT_SHARED_IMAGE}"
+
+  check_devcontainer_cli
+  check_jq
+
+  # Build from a reduced config: the image's devcontainer.metadata label is merged
+  # into every repo's config, so keep the per-repo parts (mounts, env,
+  # postCreateCommand, ...) out of it. Each repo's devcontainer.json supplies them.
+  local tmpdir status=0
+  tmpdir=$(mktemp -d)
+  jq --arg dir "$SCRIPT_DIR" '{
+      name, features, remoteUser,
+      build: (.build + {dockerfile: ($dir + "/" + .build.dockerfile), context: $dir})
+    }' "$SCRIPT_DIR/devcontainer.json" >"$tmpdir/devcontainer.json"
+
+  log_info "Building shared image $tag from $SCRIPT_DIR..."
+  devcontainer build --workspace-folder "$tmpdir" \
+    --config "$tmpdir/devcontainer.json" --image-name "$tag" || status=$?
+  rm -rf "$tmpdir"
+  [[ "$status" -eq 0 ]] || exit "$status"
+  log_success "Built $tag"
+  log_info "Use it in a repo with: $SCRIPT_NAME template <dir> --image $tag"
+}
+
+# Rewrite a devcontainer.json to run a prebuilt image instead of building.
+use_shared_image() {
+  local devcontainer_json="$1" image="$2" updated
+  # Podman: map your host uid onto the image's vscode user (uid 1000) instead of
+  # re-owning /home/vscode in a per-repo "-uid" image. This --userns comes after
+  # the CLI's own --userns=keep-id, so it wins.
+  local userns_args='[]'
+  if [[ "$CONTAINER_ENGINE" == podman ]]; then
+    userns_args='["--userns=keep-id:uid=1000,gid=1000"]'
+  fi
+  updated=$(jq --arg image "$image" --argjson userns "$userns_args" '
+    del(.build, .features)
+    | .image = $image
+    | .runArgs = ((.runArgs // []) + ($userns - (.runArgs // [])))
+    | if ($userns | length) > 0 then .updateRemoteUserUID = false else . end
+  ' "$devcontainer_json")
+  echo "$updated" >"$devcontainer_json"
+  log_info "Using shared image $image (no per-repo build)"
 }
 
 # Discovers all Docker resources associated with the current workspace.
@@ -827,6 +939,15 @@ discover_resources() {
 
   # Get image and its -uid variant
   IMAGE=$(docker inspect "$CONTAINER_ID" --format '{{.Config.Image}}' 2>/dev/null || true)
+  # Podman reports the full name, e.g. localhost/vsc-foo-uid:latest
+  IMAGE="${IMAGE%:latest}"
+  # Only images built for this workspace (vsc-*) are removed; a shared image
+  # (devc build-image) serves other repos too
+  SHARED_IMAGE=""
+  if [[ -n "$IMAGE" && "${IMAGE##*/}" != vsc-* ]]; then
+    SHARED_IMAGE="$IMAGE"
+    IMAGE=""
+  fi
   if [[ -n "$IMAGE" ]]; then
     if [[ "$IMAGE" == *-uid ]]; then
       IMAGE_UID="$IMAGE"
@@ -863,6 +984,10 @@ print_destroy_summary() {
     if docker image inspect "$IMAGE_UID" &>/dev/null; then
       echo "              $IMAGE_UID"
     fi
+  fi
+
+  if [[ -n "${SHARED_IMAGE:-}" ]]; then
+    echo "  Kept:       shared image $SHARED_IMAGE"
   fi
 
   echo ""
@@ -951,6 +1076,74 @@ cmd_destroy() {
 }
 
 # Main command dispatcher
+# Open a folder in VS Code directly inside its devcontainer (no "Reopen in
+# Container" step). VS Code builds/starts the container itself, using the
+# dev.containers.dockerPath setting (set it to "podman" for Podman).
+cmd_code() {
+  local workspace_folder
+  workspace_folder="$(get_workspace_folder "${1:-}")"
+  local devcontainer_json="$workspace_folder/.devcontainer/devcontainer.json"
+
+  if [[ ! -f "$devcontainer_json" ]]; then
+    log_error "No .devcontainer/devcontainer.json in $workspace_folder"
+    log_info "Run '$SCRIPT_NAME template $workspace_folder' first."
+    exit 1
+  fi
+
+  local code_bin="${DEVC_CODE:-code}"
+  if ! command -v "$code_bin" &>/dev/null; then
+    log_error "VS Code CLI '$code_bin' not found (set DEVC_CODE, e.g. DEVC_CODE=cursor)."
+    exit 1
+  fi
+
+  check_jq
+  strip_git_mounts_if_not_repo "$devcontainer_json" "$workspace_folder"
+
+  local container_folder
+  container_folder=$(jq -r '.workspaceFolder // "/workspace"' "$devcontainer_json")
+
+  # The authority is the hex-encoded host folder path
+  local hex
+  hex=$(printf '%s' "$workspace_folder" | od -An -tx1 | tr -d ' \n')
+
+  log_info "Opening $workspace_folder in its devcontainer..."
+  "$code_bin" --folder-uri "vscode-remote://dev-container+${hex}${container_folder}"
+}
+
+# List devcontainers (by the devcontainer.local_folder label), their images and
+# devc volumes. Uses JSON output, which Docker and Podman format differently.
+cmd_list() {
+  check_jq
+  local cid ids
+  ids=$(docker ps -aq --filter "label=devcontainer.local_folder" 2>/dev/null || true)
+
+  echo "Containers:"
+  if [[ -z "$ids" ]]; then
+    echo "  (none)"
+  else
+    {
+      printf 'NAME\tSTATE\tFOLDER\tIMAGE\n'
+      for cid in $ids; do
+        docker inspect "$cid" | jq -r '.[0] | [
+          (.Name | ltrimstr("/")), .State.Status,
+          .Config.Labels["devcontainer.local_folder"],
+          (.Config.Image | sub(":latest$"; "") | sub("^.*/"; "") | .[0:40])
+        ] | @tsv'
+      done
+    } | column -t -s $'\t' | sed 's/^/  /'
+  fi
+
+  echo ""
+  echo "Images:"
+  docker images --format '{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' \
+    | grep -E '(^|/)(vsc-|claude-devc)' | column -t -s $'\t' | sed 's/^/  /' \
+    || echo "  (none)"
+
+  echo ""
+  echo "Volumes:"
+  docker volume ls -q | grep '^devc-' | sed 's/^/  /' || echo "  (none)"
+}
+
 main() {
   if [[ $# -eq 0 ]]; then
     print_usage
@@ -962,7 +1155,7 @@ main() {
 
   case "$command" in
   .)
-    cmd_dot
+    cmd_dot "$@"
     ;;
   up)
     cmd_up "$@"
@@ -978,6 +1171,12 @@ main() {
     ;;
   shell)
     cmd_shell
+    ;;
+  code)
+    cmd_code "$@"
+    ;;
+  list | ls)
+    cmd_list
     ;;
   exec)
     [[ "${1:-}" == "--" ]] && shift
@@ -1003,6 +1202,9 @@ main() {
     ;;
   template)
     cmd_template "$@"
+    ;;
+  build-image)
+    cmd_build_image "$@"
     ;;
   help | --help | -h)
     print_usage
