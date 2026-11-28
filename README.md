@@ -1,7 +1,7 @@
 # Claude Code in a devcontainer
 
-> [!IMPORTANT]
-> This project is archived and will receive no new features. We recommend using [coop](https://github.com/trailofbits/coop) to isolate agentic workflows.
+> [!NOTE]
+> This is a maintained fork of [trailofbits/claude-code-devcontainer](https://github.com/trailofbits/claude-code-devcontainer), which upstream has archived in favor of [coop](https://github.com/trailofbits/coop). This fork adds rootless Podman support.
 
 A containerized development environment for running Claude Code with `bypassPermissions` enabled. Built at [Trail of Bits](https://www.trailofbits.com/) for security audit workflows.
 
@@ -28,7 +28,7 @@ Running Claude with `bypassPermissions` on your host machine is risky—it can e
 
   ```bash
   npm install -g @devcontainers/cli
-  git clone https://github.com/trailofbits/claude-code-devcontainer ~/.claude-devcontainer
+  git clone https://github.com/yevgenisl/claude-code-devcontainer ~/.claude-devcontainer
   ~/.claude-devcontainer/install.sh self-install
   ```
 
@@ -126,7 +126,7 @@ devc shell      # Opens shell in container
    devc .
 
    # Option B: Clone manually
-   git clone https://github.com/trailofbits/claude-code-devcontainer .devcontainer/
+   git clone https://github.com/yevgenisl/claude-code-devcontainer .devcontainer/
    ```
 
 3. Open **your project folder** in VS Code, then:
